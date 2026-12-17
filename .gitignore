@@ -1,0 +1,13 @@
+build/
+__pycache__/
+*.pyc
+*.pyo
+*.o
+*.obj
+*.efi
+*.key
+*.pem
+*.crt
+*.ppm
+.DS_Store
+scratch/

@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# Idempotent installer, Secure Boot signer, and UEFI boot-order manager for DaemonBoot.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+EFI_SRC="$PROJECT_ROOT/build/daemon-bootx64.efi"
+SYNC_SRC="$SCRIPT_DIR/daemon-boot-sync-assets"
+RENDER_SCRIPT="$SCRIPT_DIR/daemon-boot-theme-render"
+
+ESP_DIR="/boot"
+DEST_DIR="$ESP_DIR/EFI/daemon-boot"
+DEST_EFI="$DEST_DIR/daemon-bootx64.efi"
+EFI_LOADER_PATH='\\EFI\\daemon-boot\\daemon-bootx64.efi'
+EFI_LABEL="DaemonBoot"
+
+SYNC_BIN="/usr/local/bin/daemon-boot-sync-assets"
+SUDOERS_FILE="/etc/sudoers.d/daemon-boot-theme"
+
+resolve_sbctl_db_keys() {
+  local dir
+  for dir in /var/lib/sbctl/keys/db /usr/share/secureboot/keys/db; do
+    if [[ -f $dir/db.key && -f $dir/db.pem ]]; then
+      SBCTL_DB_KEY="$dir/db.key"
+      SBCTL_DB_CRT="$dir/db.pem"
+      return 0
+    elif [[ -f $dir/db.key && -f $dir/db.crt ]]; then
+      SBCTL_DB_KEY="$dir/db.key"
+      SBCTL_DB_CRT="$dir/db.crt"
+      return 0
+    fi
+  done
+  return 1
+}
+
+SBCTL_DB_KEY=""
+SBCTL_DB_CRT=""
+EFI_GLOBAL_GUID="8be4df61-93ca-11d2-aa0d-00e098032b8c"
+
+die() { echo "daemon-boot-install: $*" >&2; exit 1; }
+log() { echo "daemon-boot-install: $*"; }
+
+require_root() {
+  if (( EUID != 0 )); then
+    exec sudo "$0" "$@"
+  fi
+}
+
+efivar_bool() {
+  local p="/sys/firmware/efi/efivars/$1-$EFI_GLOBAL_GUID" val
+  [[ -r $p ]] || { echo ""; return; }
+  val=$(od -An -t u1 -j 4 -N 1 "$p" 2>/dev/null | tr -d '[:space:]') || true
+  [[ $val == "0" || $val == "1" ]] && echo "$val"
+}
+
+check_esp() {
+  [[ $(stat -f -c %T "$ESP_DIR" 2>/dev/null) == "msdos" ]] ||
+    die "$ESP_DIR is not a mounted FAT32 EFI System Partition"
+}
+
+install_sync_helper() {
+  install -m 0755 -o root -g root "$SYNC_SRC" "$SYNC_BIN"
+  local tmp
+  tmp=$(mktemp)
+  printf '%%wheel ALL=(root) NOPASSWD: %s *\n' "$SYNC_BIN" >"$tmp"
+  chmod 0440 "$tmp"
+  visudo -cf "$tmp" >/dev/null || { rm -f "$tmp"; die "visudo validation failed"; }
+  mv -f "$tmp" "$SUDOERS_FILE"
+  chown root:root "$SUDOERS_FILE"
+  chmod 0440 "$SUDOERS_FILE"
+  log "installed $SYNC_BIN and $SUDOERS_FILE"
+
+  local target_home="$HOME"
+  if [[ -n ${SUDO_USER:-} ]]; then
+    target_home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+  fi
+  local colors="$target_home/.local/state/omarchy/current/theme/colors.toml"
+  if [[ -f $colors ]]; then
+    local stage
+    stage=$(mktemp -d)
+    python3 "$RENDER_SCRIPT" --colors "$colors" --out-dir "$stage"
+    "$SYNC_BIN" "$stage"
+    rm -rf "$stage"
+    log "synced active theme sprites to $DEST_DIR"
+  fi
+}
+
+sign_efi() {
+  [[ -f $DEST_EFI ]] || die "$DEST_EFI missing (run --install first)"
+  resolve_sbctl_db_keys ||
+    die "sbctl db keys not found in /var/lib/sbctl/keys/db (run sbctl create-keys or --setup-secure-boot)"
+  local tmp
+  tmp=$(mktemp "$DEST_DIR/.daemon-bootx64.XXXXXX.efi")
+  sbsign --key "$SBCTL_DB_KEY" --cert "$SBCTL_DB_CRT" --output "$tmp" "$DEST_EFI"
+  sbverify --cert "$SBCTL_DB_CRT" "$tmp" >/dev/null || { rm -f "$tmp"; die "sbverify failed"; }
+  sync "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$DEST_EFI"
+  sync "$DEST_DIR" 2>/dev/null || true
+  log "signed and verified $DEST_EFI with $SBCTL_DB_CRT"
+}
+
+install_efi() {
+  check_esp
+  [[ -f $EFI_SRC ]] || die "$EFI_SRC missing; run 'make' in $PROJECT_ROOT first"
+  mkdir -p "$DEST_DIR"
+  local tmp
+  tmp=$(mktemp "$DEST_DIR/.daemon-bootx64.XXXXXX.efi")
+  cp "$EFI_SRC" "$tmp"
+  sync "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$DEST_EFI"
+  sync "$DEST_DIR" 2>/dev/null || true
+  log "installed $DEST_EFI"
+
+  if resolve_sbctl_db_keys; then
+    sign_efi
+  fi
+}
+
+esp_disk_and_part() {
+  local src pk partnum disk
+  src=$(findmnt -n -o SOURCE "$ESP_DIR")
+  [[ -b $src ]] || die "cannot resolve block device for $ESP_DIR"
+  partnum=$(lsblk -no PARTN "$src" | tr -d '[:space:]')
+  pk=$(lsblk -no PKNAME "$src" | tr -d '[:space:]')
+  disk="/dev/$pk"
+  [[ -b $disk && -n $partnum ]] || die "cannot resolve parent disk/partnum for $src"
+  printf '%s\t%s\n' "$disk" "$partnum"
+}
+
+ensure_boot_entry() {
+  local existing
+  existing=$(efibootmgr 2>/dev/null | awk -v lbl="$EFI_LABEL" '
+    $0 ~ "^Boot[0-9A-Fa-f]{4}\\*? " lbl "([[:space:]]|$)" {
+      sub(/^Boot/, "", $1); sub(/\*$/, "", $1); print $1; exit
+    }')
+  if [[ -n $existing ]]; then
+    echo "$existing"
+    return
+  fi
+  local disk partnum
+  IFS=$'\t' read -r disk partnum < <(esp_disk_and_part)
+  efibootmgr --create --disk "$disk" --part "$partnum" --label "$EFI_LABEL" --loader '\EFI\daemon-boot\daemon-bootx64.efi' >/dev/null
+  existing=$(efibootmgr 2>/dev/null | awk -v lbl="$EFI_LABEL" '
+    $0 ~ "^Boot[0-9A-Fa-f]{4}\\*? " lbl "([[:space:]]|$)" {
+      sub(/^Boot/, "", $1); sub(/\*$/, "", $1); print $1; exit
+    }')
+  [[ -n $existing ]] || die "failed to create EFI entry $EFI_LABEL"
+  log "created UEFI entry Boot$existing ($EFI_LABEL)"
+  echo "$existing"
+}
+
+set_trial() {
+  local id
+  id=$(ensure_boot_entry)
+  efibootmgr --bootnext "$id" >/dev/null
+  log "armed BootNext=$id ($EFI_LABEL) for next single reboot (safe trial)"
+}
+
+promote_entry() {
+  local id cur new_order
+  id=$(ensure_boot_entry)
+  cur=$(efibootmgr 2>/dev/null | sed -n 's/^BootOrder: //p' | head -n1)
+  if [[ -z $cur ]]; then
+    new_order="$id"
+  else
+    new_order="$id"
+    IFS=',' read -ra parts <<<"$cur"
+    for p in "${parts[@]}"; do
+      [[ ${p^^} == "${id^^}" ]] && continue
+      new_order+=",$p"
+    done
+  fi
+  efibootmgr --bootorder "$new_order" >/dev/null
+  log "set UEFI BootOrder: $new_order"
+}
+
+setup_secure_boot() {
+  if ! resolve_sbctl_db_keys; then
+    log "generating local sbctl Secure Boot keys..."
+    sbctl create-keys
+    resolve_sbctl_db_keys || die "sbctl create-keys succeeded but db keys were not found"
+  fi
+
+  local setup_mode sb_out=""
+  setup_mode=$(efivar_bool SetupMode)
+  sb_out=$(omarchy-boot-secure status 2>/dev/null || true)
+
+  if [[ $sb_out == *"PASS  omarchy CA in db"* && $sb_out == *"PASS  omarchy config"* ]]; then
+    log "Omarchy Secure Boot is already configured in firmware."
+  elif [[ $setup_mode != "1" && $sb_out != *"PASS  omarchy CA in db"* ]]; then
+    # Try appending Omarchy CA in User Mode first only if user already rebooted after key enrollment,
+    # otherwise instruct user to clear Secure Boot keys so Setup Mode allows full enrollment.
+    log "UEFI is in User Mode; attempting omarchy-boot-secure enable --yes..."
+    if ! omarchy-boot-secure enable --yes; then
+      cat >&2 <<'EOF'
+
+daemon-boot-install: Your HP UEFI firmware rejected appending Omarchy's Root CA in User Mode.
+Fix (1 reboot):
+  1. Reboot into HP UEFI Settings:
+       systemctl reboot --firmware-setup
+     -> Security > Secure Boot Configuration > Clear Secure Boot Keys (keep TPM 2.0 & IOMMU enabled).
+  2. Boot back into Omarchy (in Setup Mode) and run:
+       sudo ~/Work/daemon-boot/scripts/daemon-boot-install --setup-secure-boot
+EOF
+      exit 2
+    fi
+  else
+    log "enabling Omarchy Secure Boot (enrolls sbctl + Microsoft + Omarchy Root CA in Setup Mode, signs kernels & systemd-boot)..."
+    omarchy-boot-secure enable --yes
+  fi
+
+  install_efi
+  install_sync_helper
+  sign_efi
+  promote_entry
+
+  log "Secure Boot status summary:"
+  omarchy-boot-secure status || true
+  sbctl list-enrolled-keys 2>/dev/null | grep -E "CN=|O=" || true
+  if [[ $(efivar_bool SecureBoot) != "1" ]]; then
+    log "NOTE: Reboot into UEFI settings and ensure Secure Boot = Enabled, then verify with 'bootctl status'."
+  fi
+}
+
+show_status() {
+  echo "=== Secure Boot ==="
+  echo "SecureBoot=$(efivar_bool SecureBoot) SetupMode=$(efivar_bool SetupMode)"
+  omarchy-boot-secure status 2>/dev/null || true
+  echo ""
+  echo "=== DaemonBoot ESP Assets ==="
+  ls -la "$DEST_DIR" 2>/dev/null || echo "(not installed at $DEST_DIR)"
+  if [[ -f $DEST_EFI ]] && resolve_sbctl_db_keys; then
+    sbverify --cert "$SBCTL_DB_CRT" "$DEST_EFI" 2>&1 || true
+  fi
+  echo ""
+  echo "=== UEFI Boot Entries ==="
+  efibootmgr 2>/dev/null || true
+}
+
+usage() {
+  cat <<'EOF'
+Usage: daemon-boot-install [OPTIONS]
+  --install-sync       Install /usr/local/bin/daemon-boot-sync-assets & sudoers rule, sync theme
+  --install            Install daemon-bootx64.efi to ESP (and sign if sbctl db key exists)
+  --sign               Sign installed daemon-bootx64.efi with local sbctl db key
+  --trial              Register DaemonBoot EFI entry and arm BootNext for 1 reboot
+  --promote            Place DaemonBoot first in UEFI BootOrder
+  --setup-secure-boot  Enroll sbctl+Microsoft+Omarchy CA keys, sign DaemonBoot, and enable Secure Boot
+  --status             Print current Secure Boot, ESP asset, and UEFI BootOrder status
+EOF
+}
+
+if (( $# == 0 )); then
+  usage
+  exit 1
+fi
+
+actions=()
+for arg in "$@"; do
+  case "$arg" in
+    --install-sync|--install|--sign|--trial|--promote|--setup-secure-boot|--status)
+      actions+=("$arg")
+      ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown option: $arg" ;;
+  esac
+done
+
+require_root "$@"
+
+for act in "${actions[@]}"; do
+  case "$act" in
+    --install-sync) install_sync_helper ;;
+    --install) install_efi ;;
+    --sign) sign_efi ;;
+    --trial) set_trial ;;
+    --promote) promote_entry ;;
+    --setup-secure-boot) setup_secure_boot ;;
+    --status) show_status ;;
+  esac
+done

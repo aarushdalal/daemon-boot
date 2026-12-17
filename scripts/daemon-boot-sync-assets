@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Root helper installed at /usr/local/bin/daemon-boot-sync-assets.
+
+Validates staged theme.cfg and DBGR .bgra sprites and atomically installs them
+into /boot/EFI/daemon-boot/ without exposing arbitrary root file writes.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import struct
+import sys
+import tempfile
+from pathlib import Path
+
+DEST_DIR = Path("/boot/EFI/daemon-boot")
+ALLOWED_SPRITES = {
+    "daemon_logo.bgra",
+    "windows_logo.bgra",
+    "daemon_label.bgra",
+    "windows_label.bgra",
+    "hint_bar.bgra",
+}
+ALLOWED_CFG_KEYS = {"accent", "glow", "fg", "secondary", "muted", "timeout_ms", "default_os", "win_bootnext"}
+DBGR_MAGIC = 0x52474244
+MAX_SPRITE_BYTES = 2 * 1024 * 1024
+MAX_CFG_BYTES = 4096
+
+
+def die(msg: str) -> None:
+    print(f"daemon-boot-sync-assets: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def validate_cfg(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        die("invalid theme.cfg")
+    data = path.read_bytes()
+    if len(data) > MAX_CFG_BYTES:
+        die("theme.cfg exceeds size limit")
+    for raw_line in data.decode("utf-8", errors="strict").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            die(f"malformed config line: {line}")
+        k, v = line.split("=", 1)
+        if k not in ALLOWED_CFG_KEYS:
+            die(f"disallowed config key: {k}")
+        if k in {"accent", "glow", "fg", "secondary", "muted"}:
+            if not re.fullmatch(r"#[0-9a-fA-F]{6}", v):
+                die(f"invalid hex color for {k}: {v}")
+        elif k in {"timeout_ms", "win_bootnext"}:
+            if not re.fullmatch(r"[0-9]{1,6}", v):
+                die(f"invalid integer for {k}: {v}")
+        elif k == "default_os" and v not in {"daemon", "windows", "0", "1"}:
+            die(f"invalid default_os: {v}")
+    return data
+
+
+def validate_sprite(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        die(f"invalid sprite: {path.name}")
+    data = path.read_bytes()
+    if len(data) < 16 or len(data) > MAX_SPRITE_BYTES:
+        die(f"sprite size out of bounds: {path.name}")
+    magic, w, h, _ = struct.unpack("<IIII", data[:16])
+    if magic != DBGR_MAGIC or w == 0 or h == 0 or w > 2048 or h > 2048:
+        die(f"invalid DBGR header: {path.name}")
+    expected = 16 + w * h * 4
+    if len(data) != expected:
+        die(f"sprite byte length mismatch for {path.name}")
+    return data
+
+
+def atomic_write(dst: Path, payload: bytes) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=str(dst.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, dst)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        die("usage: daemon-boot-sync-assets <staging-dir>")
+    stage = Path(sys.argv[1])
+    if stage.is_symlink() or not stage.is_dir():
+        die("staging-dir must be a real directory")
+
+    cfg_path = stage / "theme.cfg"
+    if not cfg_path.exists():
+        die("missing theme.cfg")
+    validated: dict[str, bytes] = {"theme.cfg": validate_cfg(cfg_path)}
+
+    for name in ALLOWED_SPRITES:
+        sp = stage / name
+        if sp.exists():
+            validated[name] = validate_sprite(sp)
+
+    DEST_DIR.mkdir(parents=True, exist_ok=True)
+    for name, payload in validated.items():
+        atomic_write(DEST_DIR / name, payload)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

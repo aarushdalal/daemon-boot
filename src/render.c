@@ -500,8 +500,11 @@ void ui_render_frame(UiState *ui) {
     if (ui->daemon_label.bgra) draw_sprite_scaled(ui, &ui->daemon_label, cx0, label_y, lbl_scale0, lbl_alpha0);
     else draw_text_centered(ui, cx0, label_y, "DAEMON OS", 3, lerp_rgb(ui->cfg.muted, ui->cfg.fg, act0), lbl_alpha0);
 
+#ifndef DAEMON_BOOT_WIN_LABEL
+#define DAEMON_BOOT_WIN_LABEL "WINDOWS 11"
+#endif
     if (ui->windows_label.bgra) draw_sprite_scaled(ui, &ui->windows_label, cx1, label_y, lbl_scale1, lbl_alpha1);
-    else draw_text_centered(ui, cx1, label_y, "PIECE OF SHIT", 2, lerp_rgb(ui->cfg.muted, ui->cfg.fg, act1), lbl_alpha1);
+    else draw_text_centered(ui, cx1, label_y, DAEMON_BOOT_WIN_LABEL, 2, lerp_rgb(ui->cfg.muted, ui->cfg.fg, act1), lbl_alpha1);
 
     /* 5. Auto-boot countdown progress bar */
     if (ui->cfg.timeout_ms > 0 && ui->timer_fade > 0.01f) {

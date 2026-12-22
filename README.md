@@ -10,7 +10,7 @@ Built in freestanding C11 (`clang` + `lld-link`, ~20 KB PE32+ EFI binary) with z
 
 ## Demo Screenshots (Captured in QEMU + OVMF)
 
-| Default Selection (`DAEMON OS`) | Active Theme (`PIECE OF SHIT` / Windows) | `osaka-jade` Theme Sync |
+| Default Selection (`DAEMON OS`) | Active Theme (`WINDOWS 11`) | `osaka-jade` Theme Sync |
 | :---: | :---: | :---: |
 | ![DaemonOS Selected](docs/screenshots/qemu-active-daemon.png) | ![Windows Selected](docs/screenshots/qemu-active-windows.png) | ![Osaka Jade Theme](docs/screenshots/qemu-osaka-jade-windows.png) |
 
@@ -23,7 +23,7 @@ Built in freestanding C11 (`clang` + `lld-link`, ~20 KB PE32+ EFI binary) with z
   - Hooks into `omarchy-theme-set` (`theme-set.d/35-daemon-boot-sync.sh`) and reads `~/.local/state/omarchy/current/theme/colors.toml`.
   - Pre-renders anti-aliased multi-color SVG artwork into lightweight `DBGR` BGRA sprites:
     - **DaemonOS Logo**: 3 harmonious colors (`foreground`, `accent`, `secondary` hue) from the active theme + visible **`DAEMON OS`** label.
-    - **Windows Logo**: 4-pane SVG dynamically tinted with active theme colors (never stuck in static blue) + visible **`PIECE OF SHIT`** label.
+    - **Windows Logo**: 4-pane SVG dynamically tinted with active theme colors (never stuck in static blue) + visible **`WINDOWS 11`** label (override anytime via `WIN_LABEL` / `DAEMON_BOOT_WIN_LABEL` or `-DDAEMON_BOOT_WIN_LABEL='\"...\"'`).
   - Atomically installs assets to `/boot/EFI/daemon-boot/` via a strictly validated root helper (`daemon-boot-sync-assets`) with a narrow `/etc/sudoers.d/daemon-boot-theme` grant.
 - **Direct OS Chainloading (Zero Text Menu Flash)**:
   - **DaemonOS**: Clears stale `LoaderConfigTimeoutOneShot`, sets volatile `LoaderConfigTimeout="menu-disabled"` (`systemd-boot 262.2` compatibility), and chainloads `\EFI\systemd\systemd-bootx64.efi` directly into your signed kernel/UKI and LUKS unlock splash.

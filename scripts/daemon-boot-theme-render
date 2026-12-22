@@ -301,10 +301,11 @@ def generate_bundle(colors_toml: Path, out_dir: Path, timeout_ms: int = 4000) ->
         C4=pal["win_c4"],
     )
 
+    win_label = os.environ.get("DAEMON_BOOT_WIN_LABEL") or os.environ.get("WIN_LABEL") or "WINDOWS 11"
     render_svg_to_bgra(daemon_svg, 168, out_dir / "daemon_logo.bgra")
     render_svg_to_bgra(windows_svg, 168, out_dir / "windows_logo.bgra")
     render_label_bgra("DAEMON OS", pal["fg"], 21, 3, out_dir / "daemon_label.bgra")
-    render_label_bgra("PIECE OF SHIT", pal["fg"], 21, 3, out_dir / "windows_label.bgra")
+    render_label_bgra(win_label, pal["fg"], 21, 3, out_dir / "windows_label.bgra")
     render_hint_bar_bgra(pal["muted"], pal["fg"], out_dir / "hint_bar.bgra")
 
     cfg_lines = [

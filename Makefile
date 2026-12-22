@@ -12,7 +12,7 @@ EFI_LDFLAGS := /subsystem:efi_application /entry:efi_main /nodefaultlib
 SRCS := src/main.c src/render.c src/chainload.c
 OBJS := $(patsubst src/%.c,$(BUILD)/%.obj,$(SRCS))
 
-.PHONY: all clean test preview
+.PHONY: all clean test preview uninstall
 
 all: $(BUILD)/daemon-bootx64.efi
 
@@ -32,6 +32,9 @@ preview: $(BUILD)/render_preview
 
 test: all $(BUILD)/render_preview
 	python3 tests/test_daemon_boot.py
+
+uninstall:
+	./uninstall.sh --dry-run
 
 clean:
 	rm -rf $(BUILD)

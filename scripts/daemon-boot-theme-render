@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import colorsys
+import json
 import os
 import re
 import shutil
@@ -22,6 +23,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 ASSETS_DIR = PROJECT_ROOT / "assets"
 
+MULTIE_COLORS_JSON = Path("/var/cache/multienv/colors.json")
+MULTIE_THEME_CFG_MIRROR = Path("/var/cache/multienv/daemon-boot-theme.cfg")
 DEFAULT_COLORS_TOML = Path.home() / ".local/state/omarchy/current/theme/colors.toml"
 FONT_CANDIDATES = (
     "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
@@ -79,11 +82,37 @@ def color_distance(a: str, b: str) -> float:
     return ((ra - rb) ** 2 + (ga - gb) ** 2 + (ba - bb) ** 2) ** 0.5
 
 
-def resolve_palette(colors_toml: Path) -> dict[str, str]:
+def load_color_map(path: Path) -> dict[str, object]:
+    if not path.is_file():
+        return {}
+    if path.suffix.lower() == ".json":
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+    try:
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+            return data if isinstance(data, dict) else {}
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+
+
+def resolve_palette(colors_path: Path, fallback_json: Path | None = MULTIE_COLORS_JSON) -> dict[str, str]:
+    # Prefer the passed file; when syncing from the MultiEnv/LUKS cache or theme
+    # colors.toml, merge so DaemonBoot matches MultiEnv SDDM & Plymouth LUKS 1:1.
     raw: dict[str, object] = {}
-    if colors_toml.is_file():
-        with colors_toml.open("rb") as fh:
-            raw = tomllib.load(fh)
+    if fallback_json is not None and fallback_json.is_file() and colors_path != fallback_json:
+        raw.update(load_color_map(colors_path))
+        # Let MultiEnv/LUKS canonical keys take precedence only when the caller passed
+        # the live theme file, not when testing an arbitrary theme colors.toml.
+        if colors_path.resolve() == DEFAULT_COLORS_TOML.resolve():
+            for k, v in load_color_map(fallback_json).items():
+                if v:
+                    raw[k] = v
+    else:
+        raw = load_color_map(colors_path)
 
     def pick(*keys: str, default: str) -> str:
         for k in keys:
@@ -101,30 +130,32 @@ def resolve_palette(colors_toml: Path) -> dict[str, str]:
     glow = lighten_hex(accent, 0.34)
     muted = ensure_min_lightness(muted_raw, 0.38, 0.62)
 
-    candidate_keys = (
-        "bright_cyan", "cyan", "bright_blue", "blue", "cursor",
-        "bright_magenta", "magenta", "bright_green", "green",
+    # Prioritize the theme's own accent family (matching MultiEnv accentHover / bright_blue / cyan)
+    # so monochrome or cool-toned themes never pull unrelated magenta/green/brown hues.
+    preferred_keys = (
+        "accentHover", "bright_blue", "bright_cyan", "cyan", "blue",
+        "bright_green", "green", "cursor", "bright_magenta", "magenta",
         "bright_yellow", "yellow", "orange", "bright_red", "red",
-        "color6", "color14", "color5", "color13", "color2", "color12",
+        "color12", "color14", "color6", "color5", "color2",
     )
     distinct: list[str] = []
-    for k in candidate_keys:
+    for k in preferred_keys:
         c = parse_hex(raw.get(k))
         if not c:
             continue
-        c = ensure_min_lightness(c, 0.50, 0.82)
-        if color_distance(c, accent) >= 42.0 and all(color_distance(c, d) >= 36.0 for d in distinct):
+        c = ensure_min_lightness(c, 0.50, 0.84)
+        if color_distance(c, accent) >= 14.0 and all(color_distance(c, d) >= 14.0 for d in distinct):
             distinct.append(c)
 
-    secondary = distinct[0] if len(distinct) >= 1 else lighten_hex(accent, 0.22)
+    secondary = distinct[0] if len(distinct) >= 1 else lighten_hex(accent, 0.24)
     tertiary = distinct[1] if len(distinct) >= 2 else ensure_min_lightness(
         rgb_to_hex(tuple(round(c * 255) for c in colorsys.hls_to_rgb(
-            (colorsys.rgb_to_hls(*(x / 255.0 for x in hex_to_rgb(accent)))[0] + 0.12) % 1.0,
-            0.62, 0.45
+            (colorsys.rgb_to_hls(*(x / 255.0 for x in hex_to_rgb(accent)))[0] + 0.08) % 1.0,
+            0.64, 0.42
         ))),
-        0.50, 0.78,
+        0.50, 0.80,
     )
-    win_c4 = distinct[2] if len(distinct) >= 3 else fg
+    win_c4 = fg if color_distance(fg, accent) >= 24.0 else distinct[2] if len(distinct) >= 3 else lighten_hex(accent, 0.42)
 
     return {
         "accent": accent,
@@ -293,23 +324,37 @@ def generate_bundle(colors_toml: Path, out_dir: Path, timeout_ms: int = 4000) ->
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Render DaemonBoot theme sprites and config.")
-    parser.add_argument("--colors", type=Path, default=DEFAULT_COLORS_TOML)
+    parser.add_argument("--colors", type=Path, default=None, help="Path to colors.toml or MultiEnv colors.json")
     parser.add_argument("--out-dir", type=Path, default=None, help="Write bundle to local directory without sudo sync")
     parser.add_argument("--timeout-ms", type=int, default=4000)
     parser.add_argument("--sync", action="store_true", help="Install rendered bundle to ESP via daemon-boot-sync-assets")
     args = parser.parse_args()
 
+    colors_path = args.colors
+    if colors_path is None:
+        colors_path = DEFAULT_COLORS_TOML if DEFAULT_COLORS_TOML.is_file() else MULTIE_COLORS_JSON
+
     if args.out_dir is not None:
-        generate_bundle(args.colors, args.out_dir, timeout_ms=args.timeout_ms)
+        generate_bundle(colors_path, args.out_dir, timeout_ms=args.timeout_ms)
         return 0
 
     with tempfile.TemporaryDirectory(prefix="daemon-boot-stage-") as td:
         stage = Path(td)
-        generate_bundle(args.colors, stage, timeout_ms=args.timeout_ms)
+        generate_bundle(colors_path, stage, timeout_ms=args.timeout_ms)
         if args.sync:
             sync_bin = "/usr/local/bin/daemon-boot-sync-assets"
             cmd = [sync_bin, str(stage)] if os.geteuid() == 0 else ["sudo", "-n", sync_bin, str(stage)]
             subprocess.run(cmd, check=True)
+            # Mirror the active theme.cfg alongside MultiEnv's colors.json for non-root inspection.
+            try:
+                if MULTIE_THEME_CFG_MIRROR.parent.is_dir():
+                    MULTIE_THEME_CFG_MIRROR.write_text(
+                        (stage / "theme.cfg").read_text(encoding="utf-8"),
+                        encoding="utf-8",
+                    )
+                    os.chmod(MULTIE_THEME_CFG_MIRROR, 0o644)
+            except OSError:
+                pass
         else:
             print(f"Rendered bundle in {stage} (pass --sync or --out-dir)")
     return 0

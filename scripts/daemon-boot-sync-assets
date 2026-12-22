@@ -110,6 +110,12 @@ def main() -> int:
     DEST_DIR.mkdir(parents=True, exist_ok=True)
     for name, payload in validated.items():
         atomic_write(DEST_DIR / name, payload)
+    # Flush FAT32 directory entries to disk so an immediate reboot sees updated assets.
+    dir_fd = os.open(str(DEST_DIR), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
     return 0
 
 

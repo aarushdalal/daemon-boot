@@ -98,6 +98,23 @@ class DaemonBootTests(unittest.TestCase):
                 sync_assets.validate_sprite(out / "daemon_logo.bgra")
                 sync_assets.validate_sprite(out / "windows_logo.bgra")
 
+    def test_theme_renderer_supports_multienv_colors_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cjson = tdp / "colors.json"
+            cjson.write_text(
+                '{"mode":"dark","accent":"#8a9cb3","accentHover":"#7799c5",'
+                '"foreground":"#e0e1e2","muted":"#222325","cyan":"#83a2a3","blue":"#8a9cb3"}',
+                encoding="utf-8",
+            )
+            out = tdp / "out"
+            pal = renderer.generate_bundle(cjson, out)
+            self.assertEqual(pal["accent"], "#8a9cb3")
+            self.assertEqual(pal["secondary"], "#7799c5")
+            self.assertEqual(pal["tertiary"], "#83a2a3")
+            self.assertEqual(pal["win_c4"], "#e0e1e2")
+            sync_assets.validate_cfg(out / "theme.cfg")
+
     def test_sync_helper_rejects_bad_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)

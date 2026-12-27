@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Self-healing guard for DaemonBoot: survives BIOS updates that reset BootOrder
+# or disable Secure Boot, and skips safely when booted into a Btrfs snapshot.
+set -euo pipefail
+
+# Never modify ESP or NVRAM when booted into a temporary Btrfs snapshot overlay.
+if grep -q 'rootflags=subvol=@/\.snapshots/' /proc/cmdline 2>/dev/null; then
+  echo "daemon-boot-guard: booted in snapshot; skipping self-heal."
+  exit 0
+fi
+
+# Resolve the owning user's home dynamically (never hardcode a personal username).
+OWNER_USER="${SUDO_USER:-$(stat -c '%U' /usr/local/bin/daemon-boot-sync-assets 2>/dev/null || true)}"
+if [[ -n $OWNER_USER && $OWNER_USER != "root" && -d "/home/$OWNER_USER/Work/daemon-boot" ]]; then
+  OWNER_HOME="/home/$OWNER_USER"
+else
+  OWNER_HOME="$(find /home -mindepth 2 -maxdepth 4 -path '*/Work/daemon-boot/scripts/daemon-boot-install' 2>/dev/null | sed 's|/Work/daemon-boot/scripts/daemon-boot-install$||' | head -n1)"
+fi
+[[ -n ${OWNER_HOME:-} ]] || { echo "daemon-boot-guard: could not locate daemon-boot checkout."; exit 0; }
+INSTALL_SCRIPT="$OWNER_HOME/Work/daemon-boot/scripts/daemon-boot-install"
+EFI_SRC="$OWNER_HOME/Work/daemon-boot/build/daemon-bootx64.efi"
+DEST_EFI="/boot/EFI/daemon-boot/daemon-bootx64.efi"
+EFI_LABEL="DaemonBoot"
+EFI_GLOBAL_GUID="8be4df61-93ca-11d2-aa0d-00e098032b8c"
+SB_FLAG="/run/daemon-boot-secureboot-disabled"
+
+log() {
+  echo "daemon-boot-guard: $*"
+  logger -t daemon-boot-guard "$*" 2>/dev/null || true
+}
+
+[[ -x $INSTALL_SCRIPT ]] || { log "installer missing at $INSTALL_SCRIPT"; exit 0; }
+[[ $(stat -f -c %T /boot 2>/dev/null) == "msdos" ]] || { log "/boot not mounted as FAT32; skipping"; exit 0; }
+
+# 1. Ensure daemon-bootx64.efi is present, matches latest build, and is signed if sbctl db keys exist.
+DB_CRT=""
+for cand in /var/lib/sbctl/keys/db/db.pem /var/lib/sbctl/keys/db/db.crt /usr/share/secureboot/keys/db/db.pem /usr/share/secureboot/keys/db/db.crt; do
+  if [[ -f $cand ]]; then
+    DB_CRT="$cand"
+    break
+  fi
+done
+
+need_install=0
+if [[ ! -f $DEST_EFI ]]; then
+  log "missing $DEST_EFI; reinstalling"
+  need_install=1
+elif [[ -n $DB_CRT ]] && ! sbverify --cert "$DB_CRT" "$DEST_EFI" >/dev/null 2>&1; then
+  log "$DEST_EFI failed sbverify; reinstalling and signing"
+  need_install=1
+fi
+
+if (( need_install == 1 )) && [[ -f $EFI_SRC ]]; then
+  "$INSTALL_SCRIPT" --install || log "ERROR: --install failed"
+fi
+
+# 2. Ensure DaemonBoot EFI entry exists and is first in BootOrder.
+boot_id=$(efibootmgr 2>/dev/null | awk -v lbl="$EFI_LABEL" '
+  $0 ~ "^Boot[0-9A-Fa-f]{4}\\*? " lbl "([[:space:]]|$)" {
+    sub(/^Boot/, "", $1); sub(/\*$/, "", $1); print $1; exit
+  }')
+first_order=$(efibootmgr 2>/dev/null | sed -n 's/^BootOrder: //p' | head -n1 | cut -d',' -f1)
+
+if [[ -z $boot_id || ${boot_id^^} != "${first_order^^}" ]]; then
+  log "BootOrder drift detected (DaemonBoot=${boot_id:-missing}, first=${first_order:-none}); restoring"
+  "$INSTALL_SCRIPT" --promote || log "ERROR: --promote failed"
+fi
+
+# 3. Ensure root sync helper is present.
+if [[ ! -x /usr/local/bin/daemon-boot-sync-assets ]]; then
+  log "missing /usr/local/bin/daemon-boot-sync-assets; reinstalling"
+  "$INSTALL_SCRIPT" --install-sync || log "ERROR: --install-sync failed"
+fi
+
+# 4. Detect BIOS update disabling Secure Boot and leave a marker for desktop notify.
+rm -f "$SB_FLAG"
+sb_var="/sys/firmware/efi/efivars/SecureBoot-$EFI_GLOBAL_GUID"
+if [[ -r $sb_var ]]; then
+  sb_val=$(od -An -t u1 -j 4 -N 1 "$sb_var" 2>/dev/null | tr -d '[:space:]') || sb_val=""
+  if [[ $sb_val == "0" ]]; then
+    log "WARNING: UEFI Secure Boot is disabled (common after BIOS update); toggle it ON in UEFI Setup."
+    touch "$SB_FLAG"
+  fi
+fi

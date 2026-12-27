@@ -174,8 +174,27 @@ promote_entry() {
   log "set UEFI BootOrder: $new_order"
 }
 
+install_guard() {
+  local guard_src="$SCRIPT_DIR/daemon-boot-guard"
+  local unit_src="$SCRIPT_DIR/daemon-boot-guard.service"
+  [[ -f $guard_src && -f $unit_src ]] || die "guard files missing in $SCRIPT_DIR"
+  install -m 0755 -o root -g root "$guard_src" /usr/local/bin/daemon-boot-guard
+  install -m 0644 -o root -g root "$unit_src" /etc/systemd/system/daemon-boot-guard.service
+  systemctl daemon-reload
+  systemctl enable daemon-boot-guard.service >/dev/null
+  systemctl start daemon-boot-guard.service || true
+  log "installed and enabled daemon-boot-guard.service"
+}
+
+is_snapshot_boot() {
+  grep -q 'rootflags=subvol=@/\.snapshots/' /proc/cmdline 2>/dev/null
+}
+
 setup_secure_boot() {
   if ! resolve_sbctl_db_keys; then
+    if sbctl list-enrolled-keys 2>/dev/null | grep -q 'Database Key'; then
+      die "UEFI DB already has a custom Database Key enrolled, but local /var/lib/sbctl/keys is missing (are you booted in an older Btrfs snapshot?). Boot into the live '@' system instead of overwriting keys."
+    fi
     log "generating local sbctl Secure Boot keys..."
     sbctl create-keys
     resolve_sbctl_db_keys || die "sbctl create-keys succeeded but db keys were not found"
@@ -211,6 +230,7 @@ EOF
 
   install_efi
   install_sync_helper
+  install_guard
   sign_efi
   promote_entry
 
@@ -241,6 +261,7 @@ usage() {
   cat <<'EOF'
 Usage: daemon-boot-install [OPTIONS]
   --install-sync       Install /usr/local/bin/daemon-boot-sync-assets & sudoers rule, sync theme
+  --install-guard      Install & enable daemon-boot-guard.service (BIOS BootOrder & SB check)
   --install            Install daemon-bootx64.efi to ESP (and sign if sbctl db key exists)
   --sign               Sign installed daemon-bootx64.efi with local sbctl db key
   --trial              Register DaemonBoot EFI entry and arm BootNext for 1 reboot
@@ -258,7 +279,7 @@ fi
 actions=()
 for arg in "$@"; do
   case "$arg" in
-    --install-sync|--install|--sign|--trial|--promote|--setup-secure-boot|--status)
+    --install-sync|--install-guard|--install|--sign|--trial|--promote|--setup-secure-boot|--status)
       actions+=("$arg")
       ;;
     -h|--help) usage; exit 0 ;;
@@ -269,8 +290,12 @@ done
 require_root "$@"
 
 for act in "${actions[@]}"; do
+  if [[ $act != "--status" ]] && is_snapshot_boot; then
+    die "refusing to run '$act' while booted into a Btrfs snapshot overlay. Boot into your live '@' Omarchy entry first (sudo bootctl set-oneshot <live-entry>.conf && systemctl reboot)."
+  fi
   case "$act" in
     --install-sync) install_sync_helper ;;
+    --install-guard) install_guard ;;
     --install) install_efi ;;
     --sign) sign_efi ;;
     --trial) set_trial ;;
